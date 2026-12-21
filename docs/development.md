@@ -1,0 +1,27 @@
+# Development guide
+
+## Run and inspect
+
+Requires Python 3.10+. Run `python server.py`, then open `http://localhost:8000`. The app uses only the standard library. Local records are written to `opsfabric.db`; use `OPSFABRIC_DB` to override its location. Set `PORT` to change the listen port.
+
+## Automated tests
+
+Run `python -m unittest discover -s tests -v`. The suite uses Python's standard library and exercises API health, catalog access and incident create/status behavior against a temporary SQLite database.
+
+## Project layout
+
+- `server.py` — local HTTP API, static asset server and SQLite persistence.
+- `web/index.html`, `web/styles.css`, `web/app.js` — responsive browser application.
+- `docs/` — onboarding, architecture, API and security notes.
+- `tests/` — standard-library API regression tests.
+
+## Adding a connector
+
+1. Add catalog metadata with a stable connector ID and category.
+2. Implement endpoint/config validation without claiming success before a real check.
+3. Add health and sync behavior with bounded timeouts and structured failure details.
+4. Normalize events while retaining source IDs, tenant IDs and native links.
+5. Add lifecycle tests for invalid credentials, timeout, retry and disconnect.
+6. Document permissions, network direction, supported versions and secret fields.
+
+For production, replace the prototype server with separately testable API, connector and event-processing packages. Keep the UI API contract explicit and tenant-scoped. Add database migrations before evolving the local SQLite schema.

@@ -1,0 +1,12 @@
+services:
+  opsfabric:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: 8000
+      OPSFABRIC_DB: /data/opsfabric.db
+    volumes:
+      - opsfabric-data:/data
+volumes:
+  opsfabric-data:
