@@ -136,9 +136,9 @@ Add advanced SLO/error budget analysis, predictive reliability where supported, 
 
 ## 11. Current repository reality
 
-The current starter has a standard-library Python HTTP server, a responsive static browser UI, local SQLite persistence for integration metadata and created incidents, a connector catalog, sample dashboard/alert/incidents/topology/SLO/analytics data, integration add/disconnect, incident create/status updates, a Copilot demo response, and one read-only Prometheus-compatible endpoint validation API. It has basic docs, Docker packaging and standard-library tests.
+The current starter has a standard-library Python HTTP server, a responsive static browser UI, local SQLite persistence for integration metadata, incidents, alerts, manual topology/SLO definitions, workflows and local audit entries. It supports integration add/disconnect, read-only Prometheus-compatible endpoint validation, authenticated Alertmanager webhook ingestion, fingerprint deduplication, explainable time/service/label correlation, incident creation from alerts, incident status/timeline, manual topology edits, SLO configuration with honest no-measurement state, workflow request/approval tracking, evidence lookup for local RCAs, sample dashboards and reports. It includes Docker packaging, a single-replica Helm starter and standard-library tests.
 
-The current starter does **not** provide production auth, multi-tenancy, credential storage, live alert ingestion, real integration adapters beyond endpoint validation, integration log/retry workers, real observability queries, AI model/RAG integration, executable workflows, SSO, audit-grade records, Postgres, migrations, WebSockets, PDF generation, Helm or Terraform. Keep these limits visible in product UI and docs until implemented and verified.
+The current starter does **not** provide production auth, multi-tenancy, credential storage, broad live integration adapters, integration log/retry workers, real service metric queries, Kubernetes/cloud discovery, LLM/RAG integration, executable workflows, SSO, audit-grade records, Postgres migrations, WebSockets, PDF generation or Terraform. The Helm chart is a single-replica SQLite starter, not an HA or production-secure deployment. Keep these limits visible in product UI and docs until implemented and verified.
 
 ## 12. Definition of done for future work
 

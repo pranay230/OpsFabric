@@ -1,0 +1,54 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "opsfabric.fullname" . }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "opsfabric.name" . }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "opsfabric.name" . }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: opsfabric
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: PORT
+              value: "8000"
+            - name: OPSFABRIC_DB
+              value: /data/opsfabric.db
+            {{- if .Values.alertmanager.tokenSecretName }}
+            - name: OPSFABRIC_ALERTMANAGER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.alertmanager.tokenSecretName }}
+                  key: {{ .Values.alertmanager.tokenSecretKey }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "opsfabric.fullname" . }}
