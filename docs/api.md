@@ -45,7 +45,7 @@ Send `Authorization: Bearer <access_token>` for protected APIs. Admins manage in
 | POST | `/topology/nodes` | Add a manual topology node. |
 | POST | `/topology/edges` | Add a dependency edge between existing nodes. |
 | GET | `/slo` | Configured SLOs or sample SLO data. |
-| POST | `/slo` | Store an objective; returns `configured_no_measurements` until a metric query is mapped. |
+| POST | `/slo` | Store `{ "service", "name", "metric", "target", "window_days", "integration_id", "query" }`. A bound validated PromQL instant query is evaluated on read; a definition without both source and query remains unmeasured. |
 | GET | `/workflows` | List definitions, requests and statuses. |
 | POST | `/workflows` | Save a disabled workflow definition requiring approval. |
 | PATCH | `/workflows/{id}` | Enable or disable a definition. |
@@ -53,7 +53,7 @@ Send `Authorization: Bearer <access_token>` for protected APIs. Admins manage in
 | POST | `/workflow-runs/{id}/approve` | Record approval; this does not execute without a runner. |
 | GET | `/audit` | List local application audit events. |
 | GET | `/analytics` | Sample operational KPI data. |
-| POST | `/copilot` | Return a demo answer with evidence labels. |
+| POST | `/copilot` | Retrieve organization-scoped evidence and return a local summary, or call the explicitly configured LLM provider. |
 
 Incident statuses accepted by PATCH: `Triggered`, `Acknowledged`, `Investigating`, `Mitigating`, `Resolved`, `Closed`. The current client supports creation/status updates; sample incidents cannot be modified.
 
@@ -67,4 +67,4 @@ curl -X POST http://localhost:8000/api/incidents \
 
 ## Errors and limits
 
-Validation failures return 400, missing records return 404, unsupported connector validation returns 501, and a failed endpoint check returns 502. There is no rate limiting, authentication, tenant isolation, pagination, WebSocket API or production-grade audit trail in this starter. Local audit events are not tamper-proof.
+Validation failures return 400, missing records return 404, unsupported connector validation returns 501, and a failed endpoint check returns 502. The prototype has no rate limiting, project/environment scopes, pagination, WebSocket API or production-grade audit trail. Per-organization SQLite files are a local isolation measure only; local audit events are not tamper-proof.

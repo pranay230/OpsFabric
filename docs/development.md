@@ -30,3 +30,5 @@ For production, replace the prototype server with separately testable API, conne
 ## Current product workflows
 
 Alertmanager can send a bearer-token-protected webhook when `OPSFABRIC_ALERTMANAGER_TOKEN` is configured. Alerts are normalized, fingerprint-deduplicated and correlated by service/labels inside five minutes. Correlated alert groups can create incidents. SLO and topology definitions are persisted. Workflow requests and approvals are audited, but no external action runs because there is no execution runner. The local audit table is not tamper-proof and is not an enterprise audit system.
+
+Copilot retrieves organization-scoped incidents, alerts, SLOs, integrations and topology records. Without provider configuration it returns a cautious local summary. An optional OpenAI-compatible endpoint can be configured with `OPSFABRIC_LLM_BASE_URL`, `OPSFABRIC_LLM_API_KEY` and `OPSFABRIC_LLM_MODEL`; this sends retrieved tenant evidence to that provider, so enable it only after reviewing data handling.

@@ -216,6 +216,13 @@ class ApiTests(unittest.TestCase):
             server.Handler.do_GET(h)
             self.assertEqual(h.status,200)
             self.assertEqual(h.result["mode"],"live")
+            status,slo=self.call("POST","/api/slo",{"service":"demo api","target":99.9,"integration_id":instance["id"],"query":"up"})
+            self.assertEqual(status,201)
+            h=ResponseHarness("/api/slo")
+            h.authorize=server.Handler.authorize.__get__(h)
+            server.Handler.do_GET(h)
+            self.assertEqual(h.result["items"][0]["current"],1.0)
+            self.assertEqual(h.result["items"][0]["state"],"breached")
 
     def test_live_analytics_uses_stored_records_and_labels_gaps(self):
         _,incident=self.call("POST","/api/incidents",{"title":"Observed outage","service":"api"})
@@ -226,6 +233,18 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(data["mode"],"live")
         self.assertEqual(data["coverage"]["incidents"],1)
         self.assertEqual(data["kpis"][3]["value"],"Not measured")
+
+    def test_copilot_retrieves_only_organization_evidence(self):
+        _,one=self.call("POST","/api/auth/register",{"organization":"Copilot A","email":"a@copilot.test","password":"copilot-strong-password"})
+        _,two=self.call("POST","/api/auth/register",{"organization":"Copilot B","email":"b@copilot.test","password":"copilot-strong-password"})
+        self.call("POST","/api/alerts",{"name":"latency high","service":"checkout","severity":"critical","summary":"p95 exceeds target"},one["access_token"])
+        status,a=self.call("POST","/api/copilot",{"question":"why checkout latency"},one["access_token"])
+        self.assertEqual(status,200)
+        self.assertEqual(a["mode"],"grounded_summary")
+        self.assertIn("checkout",a["evidence"][0]["text"])
+        status,b=self.call("POST","/api/copilot",{"question":"why checkout latency"},two["access_token"])
+        self.assertEqual(status,200)
+        self.assertEqual(b["mode"],"no_matching_evidence")
 
 
 if __name__ == "__main__":

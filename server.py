@@ -4,7 +4,8 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs, urlsplit, urlencode
 import json, os, sqlite3, threading, uuid, urllib.request, urllib.error, secrets, re
 from datetime import datetime, timezone
-import hashlib, hmac
+import hashlib, hmac, math
+from ai import generate as generate_copilot, rank_evidence
 
 ROOT = Path(__file__).parent
 DB_PATH = Path(os.environ.get("OPSFABRIC_DB", ROOT / "opsfabric.db"))
@@ -45,7 +46,10 @@ def db(path=None):
     conn.execute("CREATE TABLE IF NOT EXISTS incident_timeline (id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS topology_nodes (id TEXT PRIMARY KEY, label TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'unknown', metadata TEXT NOT NULL DEFAULT '{}')")
     conn.execute("CREATE TABLE IF NOT EXISTS topology_edges (source TEXT NOT NULL, target TEXT NOT NULL, relationship TEXT NOT NULL DEFAULT 'depends_on', PRIMARY KEY(source,target))")
-    conn.execute("CREATE TABLE IF NOT EXISTS slos (id TEXT PRIMARY KEY, service TEXT NOT NULL, name TEXT NOT NULL, objective REAL NOT NULL, window_days INTEGER NOT NULL, metric TEXT NOT NULL, target REAL NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    conn.execute("CREATE TABLE IF NOT EXISTS slos (id TEXT PRIMARY KEY, service TEXT NOT NULL, name TEXT NOT NULL, objective REAL NOT NULL, window_days INTEGER NOT NULL, metric TEXT NOT NULL, target REAL NOT NULL, integration_id TEXT NOT NULL DEFAULT '', query TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    for column,definition in (("integration_id","TEXT NOT NULL DEFAULT ''"),("query","TEXT NOT NULL DEFAULT ''")):
+        try: conn.execute("ALTER TABLE slos ADD COLUMN "+column+" "+definition)
+        except sqlite3.OperationalError: pass
     conn.execute("CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, trigger TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, requires_approval INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS workflow_runs (id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, status TEXT NOT NULL, requested_by TEXT NOT NULL, approved_by TEXT, result TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, resource TEXT NOT NULL, details TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
@@ -191,7 +195,26 @@ class Handler(BaseHTTPRequestHandler):
             items=[dict(r) for r in conn.execute("SELECT * FROM slos ORDER BY service")]
             if items:
                 for x in items:
-                    x["current"]="No measurement"; x["budget"]="Not measured"; x["state"]="no_measurements"; x["target"]=str(x["target"])+("%" if x["metric"]=="availability" else " ms")
+                    target=float(x["target"]); x["current"]="No measurement"; x["budget"]="Not measured"; x["state"]="no_measurements"; x["measurement_error"]=None
+                    if x["query"] and x["integration_id"]:
+                        integration=conn.execute("SELECT * FROM integrations WHERE id=? AND status='connected'",(x["integration_id"],)).fetchone()
+                        if integration:
+                            try:
+                                req=urllib.request.Request(integration["endpoint"].rstrip("/")+"/api/v1/query?"+urlencode({"query":x["query"]}),headers={"Accept":"application/json","User-Agent":"OpsFabric-local-MVP"})
+                                with urllib.request.urlopen(req,timeout=8) as response: payload=json.loads(response.read())
+                                values=payload.get("data",{}).get("result",[])
+                                if payload.get("status")=="success" and values:
+                                    measured=float(values[0].get("value",[None,None])[1])
+                                    if not math.isfinite(measured): raise ValueError("Prometheus result is not a finite number")
+                                    x["current"]=round(measured,4)
+                                    if x["metric"]=="availability":
+                                        consumed=min(100,max(0,((target-measured)/max(0.000001,100-target))*100)); x["budget"]=str(round(100-consumed,1))+"%"; x["state"]="healthy" if measured>=target else "breached"
+                                    else: x["budget"]="Not calculable"; x["state"]="healthy" if measured<=target else "breached"
+                                elif payload.get("status")!="success": raise ValueError(payload.get("error","Prometheus query failed"))
+                                else: x["current"]="No series"; x["state"]="no_data"
+                            except (urllib.error.URLError,TimeoutError,ValueError,json.JSONDecodeError,TypeError) as exc: x["state"]="query_error"; x["measurement_error"]=str(exc)[:180]
+                        else: x["state"]="integration_unavailable"
+                    x["target"]=str(target)+("%" if x["metric"]=="availability" else " ms")
                 return self.json(200,{"mode":"live","items":items})
             return self.json(200,{"mode":"demo","items":[{"service":"Checkout API","target":"99.95%","current":"99.72%","budget":"18%","state":"breached"},{"service":"Catalog API","target":"99.90%","current":"99.96%","budget":"72%","state":"healthy"},{"service":"Identity","target":"99.90%","current":"99.99%","budget":"91%","state":"healthy"},{"service":"Order Processor","target":"99.95%","current":"99.98%","budget":"66%","state":"healthy"}]})
         if path == "/api/workflows": return self.json(200,{"items":[dict(r) for r in conn.execute("SELECT * FROM workflows ORDER BY created_at DESC")],"runs":[dict(r) for r in conn.execute("SELECT * FROM workflow_runs ORDER BY created_at DESC LIMIT 50")],"mode":"live"})
@@ -242,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
             central=identity_db(); token=self.headers.get("Authorization","")[7:]; central.execute("DELETE FROM sessions WHERE token_hash=?",(hashlib.sha256(token.encode()).hexdigest(),)); central.commit(); central.close(); return self.json(200,{"logged_out":True})
         identity,blocked=self.authorize(path)
         if blocked: return
-        required=("admin",) if path.startswith(("/api/integrations","/api/topology","/api/slo","/api/workflows","/api/workflow-runs","/api/organizations")) else ("admin","responder")
+        required=("admin",) if path.startswith(("/api/integrations","/api/topology","/api/slo","/api/workflows","/api/workflow-runs","/api/organizations")) else (("admin","responder","viewer") if path=="/api/copilot" else ("admin","responder"))
         if not self.allow_mutation(identity,required): return
         tenant_id=identity["organization_id"] if identity else None; webhook_ok=False; webhook_integration_id=None
         if path.startswith("/api/integrations/") and path.endswith("/webhook-token"):
@@ -350,12 +373,16 @@ class Handler(BaseHTTPRequestHandler):
             if not conn.execute("SELECT 1 FROM topology_nodes WHERE id=?",(source,)).fetchone() or not conn.execute("SELECT 1 FROM topology_nodes WHERE id=?",(target,)).fetchone(): return self.json(404,{"error":"Both topology nodes must exist"})
             conn.execute("INSERT OR REPLACE INTO topology_edges(source,target,relationship) VALUES(?,?,?)",(source,target,data.get("relationship","depends_on"))); audit(conn,"topology.edge.create",source+"->"+target,{}); conn.commit(); return self.json(201,{"source":source,"target":target})
         if path == "/api/slo":
-            service=str(data.get("service","")).strip(); name=str(data.get("name","Availability")).strip(); metric=data.get("metric","availability"); target=data.get("target")
+            service=str(data.get("service","")).strip(); name=str(data.get("name","Availability")).strip(); metric=data.get("metric","availability"); target=data.get("target"); query=str(data.get("query","")).strip(); integration_id=str(data.get("integration_id",""))
             try: target=float(target); window=int(data.get("window_days",30))
             except (TypeError,ValueError): return self.json(400,{"error":"Numeric target and window are required"})
-            if not service or metric not in ("availability","latency_ms") or not 1<=window<=90 or target<=0: return self.json(400,{"error":"Invalid service, metric, target or window"})
+            if not service or metric not in ("availability","latency_ms") or not 1<=window<=90 or not math.isfinite(target) or target<=0 or len(query)>1000: return self.json(400,{"error":"Invalid service, metric, target, query or window"})
             if metric=="availability" and target>100: return self.json(400,{"error":"Availability target cannot exceed 100"})
-            ident="SLO-"+uuid.uuid4().hex[:10].upper(); conn.execute("INSERT INTO slos(id,service,name,objective,window_days,metric,target) VALUES(?,?,?,?,?,?,?)",(ident,service,name,target,window,metric,target)); audit(conn,"slo.create",ident,{"service":service}); conn.commit(); return self.json(201,{"id":ident,"service":service,"name":name,"target":target,"metric":metric,"window_days":window,"status":"configured_no_measurements"})
+            if bool(query)!=bool(integration_id): return self.json(400,{"error":"Choose both a validated integration and a query, or leave both blank"})
+            if integration_id:
+                source=conn.execute("SELECT id FROM integrations WHERE id=? AND kind IN ('prometheus','victoriametrics') AND status='connected'",(integration_id,)).fetchone()
+                if not source: return self.json(400,{"error":"SLO measurement requires a validated Prometheus-compatible integration"})
+            ident="SLO-"+uuid.uuid4().hex[:10].upper(); conn.execute("INSERT INTO slos(id,service,name,objective,window_days,metric,target,integration_id,query) VALUES(?,?,?,?,?,?,?,?,?)",(ident,service,name,target,window,metric,target,integration_id,query)); audit(conn,"slo.create",ident,{"service":service,"measured":bool(query)}); conn.commit(); return self.json(201,{"id":ident,"service":service,"name":name,"target":target,"metric":metric,"window_days":window,"status":"configured_no_measurements" if not query else "measurement_configured"})
         if path == "/api/workflows":
             name=str(data.get("name","")).strip(); trigger=str(data.get("trigger","")).strip(); action=str(data.get("action","")).strip(); target=str(data.get("target","")).strip()
             if not all((name,trigger,action,target)): return self.json(400,{"error":"Name, trigger, action and target are required"})
@@ -371,9 +398,18 @@ class Handler(BaseHTTPRequestHandler):
             if not cur.rowcount: return self.json(409,{"error":"Run is missing or not awaiting approval"})
             audit(conn,"workflow.run.approve",run,{}); conn.commit(); return self.json(200,{"id":run,"status":"approved_pending_runner","executed":False,"message":"Approved. No execution runner is configured; no action was executed."})
         if path == "/api/copilot":
-            q=data.get("question","").strip()
-            if not q: return self.json(400,{"error":"Enter a question"})
-            return self.json(200,{"mode":"demo","answer":"I can help investigate this using the operational context currently available. The demo workspace shows Checkout API latency at 1.8 s with elevated database connection pool usage after a recent deployment. Check the deployment diff and pool settings first. Connect integrations to ground investigations in live telemetry.","evidence":["Checkout API p95 latency: 1.8 s (demo)","Orders DB connection pool: 87% (demo)","Latest production deployment: 12 min ago (demo)"],"question":q})
+            rawq=data.get("question",""); q=rawq.strip() if isinstance(rawq,str) else ""
+            if not q or len(q)>1000: return self.json(400,{"error":"Enter a question of 1000 characters or fewer"})
+            records=[]
+            for r in conn.execute("SELECT id,name,service,severity,status,source,summary,starts_at FROM alerts ORDER BY starts_at DESC LIMIT 40"): records.append({"id":r["id"],"type":"alert","text":f"{r['service']}: {r['name']} ({r['severity']}, {r['status']}) — {r['summary']}","source":r["source"],"time":r["starts_at"]})
+            for r in conn.execute("SELECT id,title,service,severity,status,owner,description,created_at FROM incidents ORDER BY created_at DESC LIMIT 30"): records.append({"id":r["id"],"type":"incident","text":f"{r['service']}: {r['title']} ({r['severity']}, {r['status']}, owner {r['owner']}) — {r['description']}","source":"OpsFabric incident","time":r["created_at"]})
+            for r in conn.execute("SELECT id,service,name,metric,target,query FROM slos ORDER BY service"): records.append({"id":r["id"],"type":"slo","text":f"{r['service']} SLO {r['name']}: {r['metric']} target {r['target']}; query {'configured' if r['query'] else 'not configured'}","source":"OpsFabric SLO","time":"current configuration"})
+            for r in conn.execute("SELECT id,label,kind,state FROM topology_nodes"): records.append({"id":r["id"],"type":"topology","text":f"Topology node {r['label']} ({r['kind']}, {r['state']})","source":"OpsFabric service topology","time":"current configuration"})
+            for r in conn.execute("SELECT id,name,kind,status FROM integrations"): records.append({"id":r["id"],"type":"integration","text":f"Integration {r['name']} ({r['kind']}) status {r['status']}","source":"OpsFabric integration hub","time":"current configuration"})
+            selected=rank_evidence(q,records)
+            if not records and not getattr(self,"identity",None): selected=[{"id":"demo-checkout","type":"demo","text":"Checkout API p95 latency is 1.8 seconds; Orders DB connection pool is 87%; checkout-api v2.14.0 deployed recently.","source":"Sample workspace data","time":"demo"}]
+            answer,mode=generate_copilot(q,selected)
+            return self.json(200,{"mode":mode,"answer":answer,"evidence":selected,"question":q,"actions_executed":False})
         if path.startswith("/api/integrations/") and path.endswith("/validate"):
             ident=path.split("/")[3]; row=conn.execute("SELECT * FROM integrations WHERE id=?",(ident,)).fetchone()
             if not row: return self.json(404,{"error":"Integration not found"})

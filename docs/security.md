@@ -20,6 +20,10 @@ The integration form currently stores a name and endpoint only. It does not acce
 - Apply request limits, input bounds, dependency updates and security monitoring.
 - Use TLS in transit and backups with tested restore procedures.
 
+## Optional Copilot provider
+
+`OPSFABRIC_LLM_BASE_URL`, `OPSFABRIC_LLM_API_KEY` and `OPSFABRIC_LLM_MODEL` opt into an OpenAI-compatible chat completions provider. When all three are set, tenant-scoped evidence is sent to that endpoint. HTTPS is required except for localhost development endpoints. Review its data processing and retention terms before enabling. The key is read from the process environment and is never saved to SQLite. If the provider is unset or unreachable, the app returns a local evidence summary and labels the result accordingly.
+
 ## Safe action model
 
 Keep read-only lookup, diagnostics, recommendations and executable actions distinct in both API permissions and user interface. Every execution should have an actor, policy decision, approval evidence, target scope, idempotency key, result and rollback reference.
