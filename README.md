@@ -18,7 +18,7 @@ Open `http://localhost:8000`. The app creates `opsfabric.db` locally. Set `PORT`
 
 - Navigate the overview, integration marketplace, observability, alerts, incidents, topology, AI RCA, automation, SLO, Copilot, analytics and settings views.
 - Register an organization, sign in, manage members and isolate each organization's operational records in a separate local SQLite database. Enable required authentication with `OPSFABRIC_REQUIRE_AUTH=1`.
-- Add and disconnect named integration instances; validate a Prometheus-compatible endpoint through the API.
+- Add and disconnect named integration instances; test Prometheus-compatible endpoints in the UI and query PromQL.
 - Ingest normalized alerts (or authenticated Alertmanager webhooks), deduplicate fingerprints, correlate related alerts and create incidents from a group.
 - Create incidents, update status and retain a local timeline.
 - Store manual topology/SLO definitions and remediation workflow requests with approval and audit records.
