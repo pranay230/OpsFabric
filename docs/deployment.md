@@ -21,18 +21,13 @@ kubectl port-forward service/opsfabric-opsfabric 8000:8000
 
 The chart creates one Deployment, ClusterIP Service and ReadWriteOnce PVC. It has health probes and runs the container as a non-root UID. It is not HA; SQLite is not suitable for multiple replicas or production SaaS. Add TLS/ingress and network controls at the customer's edge if using it for isolated evaluation.
 
+The chart requires authentication. On first open, use **Sign in / Create org** to register the first workspace administrator. Disable self-registration after onboarding with `--set auth.allowSignup=0`.
+
 ## Alertmanager webhook token
 
-Create the secret out of band. Do not commit token values to a values file:
+Sign in as an organization admin, add an Alertmanager instance, then choose **Rotate webhook token** in Connected instances. OpsFabric shows the token once. Place it in Alertmanager's secret manager and POST to `/api/webhooks/alertmanager` with `Authorization: Bearer <token>`. Each generated token is associated with one organization and integration instance. Rotating invalidates the previous token for that instance. Protect it as a secret.
 
-```sh
-kubectl create secret generic opsfabric-alertmanager \
-  --from-literal=token='replace-with-a-long-random-token'
-helm upgrade --install opsfabric ./deploy/helm/opsfabric \
-  --set alertmanager.tokenSecretName=opsfabric-alertmanager
-```
-
-Configure Alertmanager to POST its webhook JSON to `/api/webhooks/alertmanager` with `Authorization: Bearer <token>`. The receiver is the only route protected by this token. All other API routes are unauthenticated in this build. Do not expose this starter publicly or on a shared tenant network.
+The legacy `OPSFABRIC_ALERTMANAGER_TOKEN` environment variable can still protect the default local workspace receiver, but per-organization tokens are preferred. The webhook token does not authenticate general API routes; those use user sessions.
 
 ## Production deployment is not supported yet
 

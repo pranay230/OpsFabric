@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import server
@@ -26,26 +27,27 @@ class ResponseHarness:
     def send_header(self, key, value): pass
     def end_headers(self): pass
 
+    def authorize(self, path): return server.Handler.authorize(self, path)
+    def allow_mutation(self, identity, roles): return server.Handler.allow_mutation(self, identity, roles)
+
     def body(self):
         return self.payload or {}
 
 
 class ApiTests(unittest.TestCase):
     def setUp(self):
-        handle, name = tempfile.mkstemp(suffix=".db")
-        import os
-        os.close(handle)
-        self.db_path = Path(name)
+        self.temp=tempfile.TemporaryDirectory()
+        self.db_path=Path(self.temp.name)/"test.db"
         server.DB_PATH = self.db_path
 
     def tearDown(self):
-        import gc, os
+        import gc
         gc.collect()
-        try: os.unlink(self.db_path)
-        except PermissionError: pass
+        self.temp.cleanup()
 
-    def call(self, method, path, payload=None):
+    def call(self, method, path, payload=None, token=None):
         h = ResponseHarness(path, payload)
+        if token: h.headers["Authorization"] = "Bearer " + token
         if method == "GET": server.Handler.do_GET(h)
         elif method == "POST": server.Handler.do_POST(h)
         elif method == "PATCH": server.Handler.do_PATCH(h)
@@ -133,7 +135,7 @@ class ApiTests(unittest.TestCase):
         previous = os.environ.get("OPSFABRIC_ALERTMANAGER_TOKEN")
         os.environ.pop("OPSFABRIC_ALERTMANAGER_TOKEN", None)
         status, data = self.call("POST", "/api/webhooks/alertmanager", {"alerts": []})
-        self.assertEqual(status, 503)
+        self.assertEqual(status, 401)
         os.environ["OPSFABRIC_ALERTMANAGER_TOKEN"] = "test-token"
         h = ResponseHarness("/api/webhooks/alertmanager", {"alerts": [{"status": "firing", "fingerprint": "am-1", "labels": {"alertname": "HighCPU", "service": "api", "severity": "critical"}, "annotations": {"summary": "CPU high"}}]})
         h.headers["Authorization"] = "Bearer test-token"
@@ -143,12 +145,87 @@ class ApiTests(unittest.TestCase):
         if previous is None: os.environ.pop("OPSFABRIC_ALERTMANAGER_TOKEN", None)
         else: os.environ["OPSFABRIC_ALERTMANAGER_TOKEN"] = previous
 
+    def test_organization_scoped_alertmanager_token(self):
+        _, account=self.call("POST","/api/auth/register",{"organization":"Webhook Org","email":"ops@example.com","password":"another-strong-password"})
+        status,integration=self.call("POST","/api/integrations",{"kind":"alertmanager","name":"prod"},account["access_token"])
+        self.assertEqual(status,201)
+        status,secret=self.call("POST","/api/integrations/"+integration["id"]+"/webhook-token",{},account["access_token"])
+        self.assertEqual(status,201)
+        h=ResponseHarness("/api/webhooks/alertmanager",{"alerts":[{"status":"firing","fingerprint":"tenant-event","labels":{"alertname":"DiskFull","service":"storage","severity":"critical"},"annotations":{"summary":"Disk nearly full"}}]})
+        h.headers["Authorization"]="Bearer "+secret["token"]
+        server.Handler.do_POST(h)
+        self.assertEqual(h.status,202)
+        status,alerts=self.call("GET","/api/alerts",token=account["access_token"])
+        self.assertEqual(status,200)
+        self.assertEqual(alerts["mode"],"live")
+        self.assertEqual(alerts["items"][0]["service"],"storage")
+        status, integrations=self.call("GET","/api/integrations",token=account["access_token"])
+        self.assertEqual(integrations["items"][0]["status"],"connected")
+
     def test_incident_comment_is_persisted(self):
         status, incident = self.call("POST", "/api/incidents", {"title": "Test issue", "service": "Test API"})
         self.assertEqual(status, 201)
         status, comment = self.call("POST", "/api/incidents/" + incident["id"] + "/timeline", {"message": "Checking the deployment"})
         self.assertEqual(status, 201)
         self.assertEqual(comment["message"], "Checking the deployment")
+
+    def test_authentication_and_tenant_isolation(self):
+        one_status, one = self.call("POST", "/api/auth/register", {"organization":"Northstar A","email":"a@example.com","password":"a-strong-test-password"})
+        two_status, two = self.call("POST", "/api/auth/register", {"organization":"Northstar B","email":"b@example.com","password":"b-strong-test-password"})
+        self.assertEqual(one_status, 201)
+        self.assertEqual(two_status, 201)
+        self.assertNotEqual(one["organization"]["id"], two["organization"]["id"])
+        self.assertEqual(self.call("POST", "/api/incidents", {"title":"Tenant A","service":"Service A"}, one["access_token"])[0], 201)
+        self.assertEqual(self.call("POST", "/api/incidents", {"title":"Tenant B","service":"Service B"}, two["access_token"])[0], 201)
+        status, a = self.call("GET", "/api/incidents", token=one["access_token"])
+        self.assertEqual(status, 200)
+        self.assertTrue(all(i["service"]=="Service A" for i in a["items"]))
+        status, b = self.call("GET", "/api/incidents", token=two["access_token"])
+        self.assertTrue(all(i["service"]=="Service B" for i in b["items"]))
+        login_status, login = self.call("POST", "/api/auth/login", {"email":"a@example.com","password":"a-strong-test-password"})
+        self.assertEqual(login_status, 200)
+        self.assertEqual(login["organization"]["id"], one["organization"]["id"])
+        member_status, member = self.call("POST", "/api/organizations/members", {"email":"viewer@example.com","password":"a-viewer-test-password","role":"viewer"}, login["access_token"])
+        self.assertEqual(member_status, 201)
+        old = os.environ.get("OPSFABRIC_REQUIRE_AUTH")
+        os.environ["OPSFABRIC_REQUIRE_AUTH"] = "1"
+        self.assertEqual(self.call("GET", "/api/incidents")[0], 401)
+        self.assertEqual(self.call("GET", "/api/incidents", token=login["access_token"])[0], 200)
+        viewer_status, viewer = self.call("POST", "/api/auth/login", {"email":"viewer@example.com","password":"a-viewer-test-password","organization_slug":one["organization"]["slug"]})
+        self.assertEqual(viewer_status, 200)
+        self.assertEqual(self.call("POST", "/api/incidents", {"title":"Denied","service":"API"}, viewer["access_token"])[0], 403)
+        if old is None: os.environ.pop("OPSFABRIC_REQUIRE_AUTH", None)
+        else: os.environ["OPSFABRIC_REQUIRE_AUTH"] = old
+
+    def test_prometheus_validation_and_live_query(self):
+        status, instance = self.call("POST", "/api/integrations", {"kind":"prometheus","name":"dev","endpoint":"http://prometheus.local"})
+        self.assertEqual(status, 201)
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return json.dumps({"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"up"},"value":[1,"1"]}]}}).encode()
+        with patch("server.urllib.request.urlopen", return_value=FakeResponse()):
+            h=ResponseHarness("/api/integrations/"+instance["id"]+"/validate",{})
+            h.authorize=server.Handler.authorize.__get__(h)
+            h.allow_mutation=server.Handler.allow_mutation.__get__(h)
+            server.Handler.do_POST(h)
+            self.assertEqual(h.status,200)
+            self.assertEqual(h.result["status"],"connected")
+            h=ResponseHarness("/api/metrics/query?integration_id="+instance["id"]+"&query=up")
+            h.authorize=server.Handler.authorize.__get__(h)
+            server.Handler.do_GET(h)
+            self.assertEqual(h.status,200)
+            self.assertEqual(h.result["mode"],"live")
+
+    def test_live_analytics_uses_stored_records_and_labels_gaps(self):
+        _,incident=self.call("POST","/api/incidents",{"title":"Observed outage","service":"api"})
+        self.call("PATCH","/api/incidents/"+incident["id"],{"status":"Resolved"})
+        self.call("POST","/api/alerts",{"name":"api down","service":"api","starts_at":"2026-01-01T00:00:00+00:00"})
+        status,data=self.call("GET","/api/analytics")
+        self.assertEqual(status,200)
+        self.assertEqual(data["mode"],"live")
+        self.assertEqual(data["coverage"]["incidents"],1)
+        self.assertEqual(data["kpis"][3]["value"],"Not measured")
 
 
 if __name__ == "__main__":

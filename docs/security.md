@@ -2,9 +2,11 @@
 
 ## Current starter boundary
 
-This repository is a local product prototype, not a hardened multi-tenant service. It has no user login, organization-level isolation, SSO/OIDC, RBAC, rate limiting, credential vault or production audit log. The API binds to `0.0.0.0` by default for container usability; keep it on a trusted development network.
+This repository is a local product prototype, not a hardened multi-tenant service. It now supports organization registration, scrypt password hashes, expiring opaque bearer sessions, basic admin/responder/viewer role checks, member creation and separate SQLite files per organization. Set `OPSFABRIC_REQUIRE_AUTH=1` to require sessions on API routes. Self-registration is enabled by default for local setup and can be disabled with `OPSFABRIC_ALLOW_SIGNUP=0`.
 
-The integration form currently stores a name and endpoint only. It does not accept credentials. Prometheus validation makes an outbound HTTP request to the configured endpoint, so do not expose this unauthenticated route to untrusted users or networks. Production implementations must add URL allowlists, DNS/IP validation, egress controls and protections against SSRF and redirect abuse.
+These controls are a development foundation, not production identity. There is no SSO/OIDC, MFA, rate limiting, password reset, invite lifecycle, session rotation/revocation UI, central secrets vault, Postgres or tamper-resistant audit service. The API binds to `0.0.0.0` by default for container usability; keep it on a trusted development network.
+
+The integration form currently stores a name and endpoint only. It does not accept credentials. Prometheus validation makes an outbound HTTP request to the configured endpoint, so do not expose this prototype to untrusted networks. Production implementations must add URL allowlists, DNS/IP validation, egress controls and protections against SSRF and redirect abuse.
 
 ## Production requirements
 

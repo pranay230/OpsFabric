@@ -19,3 +19,5 @@ resources:
 alertmanager:
   tokenSecretName: ""
   tokenSecretKey: token
+auth:
+  allowSignup: "1"

@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 opsfabric.db
+*.db
+tenants/
 *.sqlite
 *.sqlite3
 .venv/

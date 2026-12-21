@@ -28,6 +28,10 @@ spec:
               value: "8000"
             - name: OPSFABRIC_DB
               value: /data/opsfabric.db
+            - name: OPSFABRIC_REQUIRE_AUTH
+              value: "1"
+            - name: OPSFABRIC_ALLOW_SIGNUP
+              value: {{ .Values.auth.allowSignup | quote }}
             {{- if .Values.alertmanager.tokenSecretName }}
             - name: OPSFABRIC_ALERTMANAGER_TOKEN
               valueFrom:

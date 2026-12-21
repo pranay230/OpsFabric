@@ -17,6 +17,7 @@ Open `http://localhost:8000`. The app creates `opsfabric.db` locally. Set `PORT`
 ## Current functionality
 
 - Navigate the overview, integration marketplace, observability, alerts, incidents, topology, AI RCA, automation, SLO, Copilot, analytics and settings views.
+- Register an organization, sign in, manage members and isolate each organization's operational records in a separate local SQLite database. Enable required authentication with `OPSFABRIC_REQUIRE_AUTH=1`.
 - Add and disconnect named integration instances; validate a Prometheus-compatible endpoint through the API.
 - Ingest normalized alerts (or authenticated Alertmanager webhooks), deduplicate fingerprints, correlate related alerts and create incidents from a group.
 - Create incidents, update status and retain a local timeline.
@@ -25,7 +26,7 @@ Open `http://localhost:8000`. The app creates `opsfabric.db` locally. Set `PORT`
 - Download a sample CSV and text report. Run in Docker Compose or use the single-replica Helm starter chart.
 - Use the API and standard-library regression tests.
 
-The catalog is broader than the implemented adapters. Alertmanager webhooks and Prometheus-compatible read-only validation are the implemented live ingress/validation paths; the other catalog entries are not live connectors. Demo values never represent connected customer telemetry. Workflow approval does not execute an action because no runner exists. This local starter is not production-ready and has no authentication, multi-tenant isolation, encrypted credential management, or enterprise audit storage.
+The catalog is broader than the implemented adapters. Alertmanager webhooks and Prometheus-compatible read-only validation are the implemented live ingress/validation paths; the other catalog entries are not live connectors. Demo values never represent connected customer telemetry. Workflow approval does not execute an action because no runner exists. Local authentication uses scrypt password hashes and expiring bearer sessions, but this starter still lacks production-grade identity, SSO, centralized RBAC administration, encrypted connector credentials, Postgres and tamper-resistant audit storage.
 
 ## Product and engineering docs
 

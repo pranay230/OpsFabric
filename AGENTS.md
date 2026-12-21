@@ -7,7 +7,7 @@ Before changing this repository, read `PRODUCT_VISION.md`, then inspect the exis
 - Preserve the OpsFabric goal: connect and coordinate existing SRE tools; do not invent fake live integration status or operational data.
 - Keep demo content explicitly labeled in both UI and API responses. Report actual capability boundaries honestly.
 - Use connector contracts and module boundaries. Avoid scattering provider-specific logic through unrelated UI and API code.
-- Keep tenant, project, environment and authorization scope in all production data/API design. The current local MVP has no tenant auth; do not describe it as safe for shared or public deployment.
+- Keep tenant, project, environment and authorization scope in all production data/API design. The local MVP now has basic bearer login, roles and per-organization SQLite files, but is not safe for shared or public deployment.
 - Separate observed evidence, AI hypotheses, recommendations, approvals and executed actions. Never silently execute potentially disruptive actions.
 - Add/update docs and regression tests for behavior changes. Tests should be deterministic and avoid external services unless a test explicitly uses a controlled mock.
 - Preserve an easy local developer path. The current starter uses Python's standard library; explain any new dependency and provide reproducible setup.

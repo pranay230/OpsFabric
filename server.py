@@ -1,8 +1,8 @@
 """OpsFabric local MVP API. Uses only the Python standard library."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, urlsplit
-import json, os, sqlite3, threading, uuid, urllib.request, urllib.error
+from urllib.parse import urlparse, parse_qs, urlsplit, urlencode
+import json, os, sqlite3, threading, uuid, urllib.request, urllib.error, secrets, re
 from datetime import datetime, timezone
 import hashlib, hmac
 
@@ -36,8 +36,8 @@ DEMO_INCIDENTS = [
     {"id":"INC-2475","title":"Catalog API intermittent 5xx errors","service":"Catalog API","severity":"medium","status":"Acknowledged","owner":"Unassigned","updated":"42 min ago","description":"Error rate above baseline in eu-west-1.","timeline":[{"time":"13:58","text":"Incident acknowledged."}]},
 ]
 
-def db():
-    conn = sqlite3.connect(DB_PATH)
+def db(path=None):
+    conn = sqlite3.connect(path or DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE IF NOT EXISTS integrations (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, endpoint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'disconnected', last_sync TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, title TEXT NOT NULL, service TEXT NOT NULL, severity TEXT NOT NULL, status TEXT NOT NULL, owner TEXT NOT NULL, description TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
@@ -51,6 +51,39 @@ def db():
     conn.execute("CREATE TABLE IF NOT EXISTS audit_events (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, resource TEXT NOT NULL, details TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
     conn.commit()
     return conn
+
+def identity_db():
+    conn=sqlite3.connect(DB_PATH); conn.row_factory=sqlite3.Row
+    conn.execute("CREATE TABLE IF NOT EXISTS organizations(id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    conn.execute("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, organization_id TEXT NOT NULL, email TEXT NOT NULL, salt BLOB NOT NULL, password_hash BLOB NOT NULL, role TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(organization_id,email))")
+    conn.execute("CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, organization_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    conn.execute("CREATE TABLE IF NOT EXISTS webhook_tokens(token_hash TEXT PRIMARY KEY, organization_id TEXT NOT NULL, integration_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    conn.commit(); return conn
+
+def tenant_db(organization_id=None):
+    if not organization_id: return db()
+    tenant_dir=DB_PATH.parent/"tenants"; tenant_dir.mkdir(parents=True,exist_ok=True)
+    path=tenant_dir/(organization_id+".db")
+    return db(path)
+
+def request_identity(handler):
+    auth=handler.headers.get("Authorization","")
+    if not auth.startswith("Bearer "): return None
+    token=auth[7:]
+    conn=identity_db()
+    try:
+        row=conn.execute("SELECT u.id,u.email,u.role,u.organization_id,o.name AS organization_name,o.slug FROM sessions s JOIN users u ON u.id=s.user_id JOIN organizations o ON o.id=s.organization_id WHERE s.token_hash=? AND s.expires_at>?",(hashlib.sha256(token.encode()).hexdigest(),datetime.now(timezone.utc).isoformat())).fetchone()
+        return dict(row) if row else None
+    finally: conn.close()
+
+def auth_required(): return os.environ.get("OPSFABRIC_REQUIRE_AUTH","0").lower() in ("1","true","yes")
+
+def require_role(identity, roles): return identity is None or identity.get("role") in roles
+
+def create_session(conn,user):
+    token=secrets.token_urlsafe(36); expires=(datetime.now(timezone.utc)+__import__('datetime').timedelta(hours=12)).isoformat()
+    conn.execute("INSERT INTO sessions(token_hash,user_id,organization_id,expires_at) VALUES(?,?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),user["id"],user["organization_id"],expires)); conn.commit()
+    return token,expires
 
 def audit(conn, action, resource, details, actor="local-user"):
     conn.execute("INSERT INTO audit_events(id,actor,action,resource,details) VALUES(?,?,?,?,?)",(str(uuid.uuid4()),actor,action,resource,json.dumps(details)))
@@ -79,17 +112,50 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "OpsFabric/0.1"
     def log_message(self, fmt, *args): print("%s [%s] %s" % (self.log_date_time_string(), self.address_string(), fmt % args))
     def json(self, status, data):
-        body = json.dumps(data).encode(); self.send_response(status); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Content-Length",str(len(body))); self.send_header("Access-Control-Allow-Origin","*"); self.end_headers(); self.wfile.write(body)
+        body = json.dumps(data).encode(); self.send_response(status); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
     def body(self):
         n = int(self.headers.get("Content-Length", "0")); return json.loads(self.rfile.read(n) or b"{}")
+    def authorize(self,path):
+        if path.startswith("/api/auth/") or path in ("/api/health","/api/catalog","/api/webhooks/alertmanager"): return None,False
+        raw=self.headers.get("Authorization",""); identity=request_identity(self) if raw.startswith("Bearer ") else None
+        if raw.startswith("Bearer ") and identity is None: self.json(401,{"error":"Invalid or expired session"}); return None,True
+        if auth_required() and identity is None: self.json(401,{"error":"Authentication required"}); return None,True
+        self.identity=identity
+        return identity,False
+    def allow_mutation(self,identity,roles):
+        if require_role(identity,roles): return True
+        self.json(403,{"error":"Your organization role does not permit this operation"}); return False
     def do_OPTIONS(self):
-        self.send_response(204); self.send_header("Access-Control-Allow-Origin","*"); self.send_header("Access-Control-Allow-Methods","GET,POST,PATCH,DELETE,OPTIONS"); self.send_header("Access-Control-Allow-Headers","Content-Type"); self.end_headers()
+        self.send_response(204); self.end_headers()
     def do_GET(self):
-        path = urlparse(self.path).path; conn = db()
+        path = urlparse(self.path).path
+        if path=="/api/auth/me":
+            identity=request_identity(self)
+            return self.json(200,{"user":{"id":identity["id"],"email":identity["email"],"role":identity["role"]},"organization":{"id":identity["organization_id"],"name":identity["organization_name"],"slug":identity["slug"]}}) if identity else self.json(401,{"error":"Login required"})
+        identity,blocked=self.authorize(path)
+        if blocked: return
+        conn=tenant_db(identity["organization_id"] if identity else None)
+        if path=="/api/organizations/current" and identity: return self.json(200,{"organization":{"id":identity["organization_id"],"name":identity["organization_name"],"slug":identity["slug"]},"user":{"id":identity["id"],"email":identity["email"],"role":identity["role"]}})
+        if path=="/api/organizations/members" and identity:
+            central=identity_db(); users=[dict(r) for r in central.execute("SELECT id,email,role,created_at FROM users WHERE organization_id=? ORDER BY created_at",(identity["organization_id"],))]; central.close(); return self.json(200,{"items":users})
         if path == "/api/health": return self.json(200,{"status":"ok","product":"OpsFabric","mode":"local-mvp"})
         if path == "/api/catalog": return self.json(200,{"items":[dict(id=i,name=n,category=c,description=d,icon=ic,badge=b) for i,n,c,d,ic,b in CATALOG]})
         if path == "/api/integrations":
             rows = [dict(r) for r in conn.execute("SELECT * FROM integrations ORDER BY created_at DESC")]; return self.json(200,{"items":rows})
+        if path == "/api/metrics/query":
+            params=parse_qs(urlparse(self.path).query); ident=(params.get("integration_id") or [""])[0]; query=(params.get("query") or [""])[0]
+            if not query or len(query)>1000: return self.json(400,{"error":"A PromQL query of 1000 characters or fewer is required"})
+            integration=conn.execute("SELECT * FROM integrations WHERE id=?",(ident,)).fetchone()
+            if not integration: return self.json(404,{"error":"Integration not found"})
+            if integration["kind"] not in ("prometheus","victoriametrics") or integration["status"]!="connected": return self.json(409,{"error":"A validated Prometheus-compatible integration is required"})
+            endpoint=integration["endpoint"].rstrip("/"); parsed=urlsplit(endpoint)
+            if parsed.scheme not in ("http","https") or not parsed.hostname or parsed.username or parsed.password: return self.json(400,{"error":"Invalid integration endpoint"})
+            try:
+                req=urllib.request.Request(endpoint+"/api/v1/query?"+urlencode({"query":query}),headers={"Accept":"application/json","User-Agent":"OpsFabric-local-MVP"})
+                with urllib.request.urlopen(req,timeout=10) as res: payload=json.loads(res.read())
+                if payload.get("status")!="success": return self.json(502,{"error":payload.get("error","Prometheus query failed")})
+                return self.json(200,{"mode":"live","integration_id":ident,"query":query,"data":payload.get("data",{}),"fetched_at":datetime.now(timezone.utc).isoformat()})
+            except (urllib.error.URLError,TimeoutError,json.JSONDecodeError) as exc: return self.json(502,{"error":"Prometheus query failed: "+str(exc)[:200]})
         if path == "/api/alerts":
             live=[dict(r) for r in conn.execute("SELECT * FROM alerts ORDER BY starts_at DESC")]
             for a in live: a["labels"]=json.loads(a["labels"])
@@ -130,10 +196,77 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200,{"mode":"demo","items":[{"service":"Checkout API","target":"99.95%","current":"99.72%","budget":"18%","state":"breached"},{"service":"Catalog API","target":"99.90%","current":"99.96%","budget":"72%","state":"healthy"},{"service":"Identity","target":"99.90%","current":"99.99%","budget":"91%","state":"healthy"},{"service":"Order Processor","target":"99.95%","current":"99.98%","budget":"66%","state":"healthy"}]})
         if path == "/api/workflows": return self.json(200,{"items":[dict(r) for r in conn.execute("SELECT * FROM workflows ORDER BY created_at DESC")],"runs":[dict(r) for r in conn.execute("SELECT * FROM workflow_runs ORDER BY created_at DESC LIMIT 50")],"mode":"live"})
         if path == "/api/audit": return self.json(200,{"items":[dict(r) for r in conn.execute("SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 100")],"mode":"live"})
-        if path == "/api/analytics": return self.json(200,{"mode":"demo","kpis":[{"label":"MTTR","value":"24m","change":"↓ 18%"},{"label":"MTTD","value":"3m 12s","change":"↓ 11%"},{"label":"Alert noise","value":"32%","change":"↓ 8%"},{"label":"Change failure","value":"4.2%","change":"↑ 0.6%"}],"weekly":[22,31,18,28,15,24,12]})
+        if path == "/api/analytics":
+            total=conn.execute("SELECT COUNT(*) FROM incidents").fetchone()[0]; alert_count=conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0]
+            if total or alert_count:
+                durations=[]
+                for incident in conn.execute("SELECT * FROM incidents WHERE status IN ('Resolved','Closed')"):
+                    resolved=conn.execute("SELECT created_at FROM incident_timeline WHERE incident_id=? AND message LIKE 'Status changed to Resolved%' ORDER BY created_at LIMIT 1",(incident["id"],)).fetchone()
+                    if resolved:
+                        minutes=(parse_time(resolved["created_at"])-parse_time(incident["created_at"])).total_seconds()/60
+                        if minutes>=0: durations.append(minutes)
+                delays=[]
+                for alert in conn.execute("SELECT starts_at,created_at FROM alerts"):
+                    mins=(parse_time(alert["created_at"])-parse_time(alert["starts_at"])).total_seconds()/60
+                    if mins>=0: delays.append(mins)
+                firing_count=conn.execute("SELECT COUNT(*) FROM alerts WHERE status='firing'").fetchone()[0]; groups=len(correlate_alerts(conn)); noise=round(100*(1-groups/max(1,firing_count))) if firing_count else None
+                avg_mttr=round(sum(durations)/len(durations)) if durations else None; avg_mttd=round(sum(delays)/len(delays),1) if delays else None
+                return self.json(200,{"mode":"live","kpis":[{"label":"MTTR","value":str(avg_mttr)+"m" if avg_mttr is not None else "No data","change":"computed from resolved incidents"},{"label":"MTTD","value":str(avg_mttd)+"m" if avg_mttd is not None else "No data","change":"ingestion minus source time"},{"label":"Alert noise","value":str(noise)+"%" if noise is not None else "No data","change":"estimated from firing alert groups"},{"label":"Change failure","value":"Not measured","change":"deployment source not configured"}],"weekly":[],"coverage":{"incidents":total,"alerts":alert_count,"firing_alerts":firing_count,"resolved_incidents":len(durations)},"definitions":{"mttr":"mean created-to-resolved duration for stored incidents","mttd":"mean source-to-ingestion delay for stored alerts","alert_noise":"one minus current firing group count divided by firing alert count; approximate"}})
+            return self.json(200,{"mode":"demo","kpis":[{"label":"MTTR","value":"24m","change":"↓ 18%"},{"label":"MTTD","value":"3m 12s","change":"↓ 11%"},{"label":"Alert noise","value":"32%","change":"↓ 8%"},{"label":"Change failure","value":"4.2%","change":"↑ 0.6%"}],"weekly":[22,31,18,28,15,24,12]})
         return self.json(404,{"error":"Not found"})
     def do_POST(self):
-        path = urlparse(self.path).path; data = self.body(); conn = db()
+        path = urlparse(self.path).path; data = self.body()
+        if path=="/api/auth/register":
+            if os.environ.get("OPSFABRIC_ALLOW_SIGNUP","1").lower() in ("0","false","no"): return self.json(403,{"error":"Organization self-registration is disabled"})
+            org=str(data.get("organization","")).strip(); email=str(data.get("email","")).strip().lower(); password=data.get("password","")
+            if not org or len(org)>120 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email) or not isinstance(password,str) or len(password)<12: return self.json(400,{"error":"Provide an organization, valid email and password of at least 12 characters"})
+            slug=re.sub(r"[^a-z0-9]+","-",org.lower()).strip("-")[:64] or "org"; central=identity_db(); orgid=str(uuid.uuid4()); uid=str(uuid.uuid4()); salt=secrets.token_bytes(16); hashed=hashlib.scrypt(password.encode(),salt=salt,n=2**14,r=8,p=1,dklen=32)
+            try:
+                central.execute("INSERT INTO organizations(id,name,slug) VALUES(?,?,?)",(orgid,org,slug)); central.execute("INSERT INTO users(id,organization_id,email,salt,password_hash,role) VALUES(?,?,?,?,?,?)",(uid,orgid,email,salt,hashed,"admin")); token,expires=create_session(central,{"id":uid,"organization_id":orgid}); central.close()
+            except sqlite3.IntegrityError:
+                central.close(); return self.json(409,{"error":"Organization slug or organization user already exists"})
+            tenant_db(orgid).close()
+            return self.json(201,{"access_token":token,"token_type":"Bearer","expires_at":expires,"user":{"id":uid,"email":email,"role":"admin"},"organization":{"id":orgid,"name":org,"slug":slug}})
+        if path=="/api/auth/login":
+            email=str(data.get("email","")).strip().lower(); password=data.get("password",""); slug=data.get("organization_slug"); central=identity_db()
+            rows=central.execute("SELECT u.*,o.name AS organization_name,o.slug FROM users u JOIN organizations o ON o.id=u.organization_id WHERE u.email=?"+(" AND o.slug=?" if slug else ""),(email,slug) if slug else (email,)).fetchall()
+            if not rows: central.close(); return self.json(401,{"error":"Invalid email or password"})
+            if len(rows)>1: central.close(); return self.json(400,{"error":"Organization slug is required for this email"})
+            user=rows[0]; valid=hashlib.scrypt(str(password).encode(),salt=user["salt"],n=2**14,r=8,p=1,dklen=32)
+            if not hmac.compare_digest(valid,user["password_hash"]): central.close(); return self.json(401,{"error":"Invalid email or password"})
+            token,expires=create_session(central,user); central.close()
+            return self.json(200,{"access_token":token,"token_type":"Bearer","expires_at":expires,"user":{"id":user["id"],"email":email,"role":user["role"]},"organization":{"id":user["organization_id"],"name":user["organization_name"],"slug":user["slug"]}})
+        if path=="/api/auth/logout":
+            identity=request_identity(self)
+            if not identity: return self.json(401,{"error":"Login required"})
+            central=identity_db(); token=self.headers.get("Authorization","")[7:]; central.execute("DELETE FROM sessions WHERE token_hash=?",(hashlib.sha256(token.encode()).hexdigest(),)); central.commit(); central.close(); return self.json(200,{"logged_out":True})
+        identity,blocked=self.authorize(path)
+        if blocked: return
+        required=("admin",) if path.startswith(("/api/integrations","/api/topology","/api/slo","/api/workflows","/api/workflow-runs","/api/organizations")) else ("admin","responder")
+        if not self.allow_mutation(identity,required): return
+        tenant_id=identity["organization_id"] if identity else None; webhook_ok=False; webhook_integration_id=None
+        if path.startswith("/api/integrations/") and path.endswith("/webhook-token"):
+            if not identity: return self.json(401,{"error":"Sign in to an organization before issuing a webhook token"})
+            parts=path.split("/"); instance_id=parts[3]; integration=tenant_db(tenant_id).execute("SELECT * FROM integrations WHERE id=?",(instance_id,)).fetchone()
+            if not integration: return self.json(404,{"error":"Integration not found"})
+            if integration["kind"]!="alertmanager": return self.json(400,{"error":"Webhook tokens are supported for Alertmanager instances"})
+            raw=secrets.token_urlsafe(36); central=identity_db(); central.execute("DELETE FROM webhook_tokens WHERE organization_id=? AND integration_id=?",(tenant_id,instance_id)); central.execute("INSERT INTO webhook_tokens(token_hash,organization_id,integration_id) VALUES(?,?,?)",(hashlib.sha256(raw.encode()).hexdigest(),tenant_id,instance_id)); central.commit(); central.close(); scoped=tenant_db(tenant_id); audit(scoped,"integration.webhook_token.rotate",instance_id,{}); scoped.commit(); scoped.close(); return self.json(201,{"token":raw,"header":"Authorization: Bearer <token>","delivery_url":"/api/webhooks/alertmanager","shown_once":True})
+        if path=="/api/webhooks/alertmanager":
+            auth=self.headers.get("Authorization",""); bearer=auth[7:] if auth.startswith("Bearer ") else ""; central=identity_db()
+            row=central.execute("SELECT organization_id,integration_id FROM webhook_tokens WHERE token_hash=?",(hashlib.sha256(bearer.encode()).hexdigest(),)).fetchone() if bearer else None
+            global_token=os.environ.get("OPSFABRIC_ALERTMANAGER_TOKEN")
+            if row: tenant_id=row["organization_id"]; webhook_integration_id=row["integration_id"]; webhook_ok=True
+            elif global_token and hmac.compare_digest(auth,"Bearer "+global_token): webhook_ok=True
+            else: central.close(); return self.json(401,{"error":"Invalid webhook token"})
+            central.close()
+        conn=tenant_db(tenant_id)
+        if path=="/api/organizations/members":
+            email=str(data.get("email","")).strip().lower(); password=data.get("password",""); role=data.get("role","responder")
+            if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",email) or not isinstance(password,str) or len(password)<12 or role not in ("admin","responder","viewer"): return self.json(400,{"error":"Provide a valid email, 12-character password and admin/responder/viewer role"})
+            salt=secrets.token_bytes(16); hashed=hashlib.scrypt(password.encode(),salt=salt,n=2**14,r=8,p=1,dklen=32); uid=str(uuid.uuid4()); central=identity_db()
+            try: central.execute("INSERT INTO users(id,organization_id,email,salt,password_hash,role) VALUES(?,?,?,?,?,?)",(uid,identity["organization_id"],email,salt,hashed,role)); central.commit()
+            except sqlite3.IntegrityError: central.close(); return self.json(409,{"error":"Email is already a member of this organization"})
+            central.close(); audit(conn,"organization.member.add",uid,{"role":role,"email":email}); conn.commit(); return self.json(201,{"id":uid,"email":email,"role":role})
         if path == "/api/alerts":
             name=str(data.get("name","")).strip(); service=str(data.get("service","")).strip()
             if not name or not service: return self.json(400,{"error":"Alert name and service are required"})
@@ -150,9 +283,7 @@ class Handler(BaseHTTPRequestHandler):
             ident="ALT-"+uuid.uuid4().hex[:10].upper(); conn.execute("INSERT INTO alerts(id,fingerprint,name,service,severity,source,status,summary,labels,starts_at) VALUES(?,?,?,?,?,?,?,?,?,?)",(ident,fingerprint,name,service,severity,str(data.get("source","API")),"firing",str(data.get("summary","")),json.dumps(labels),now)); audit(conn,"alert.ingest",ident,{"source":data.get("source","API")}); conn.commit()
             return self.json(201,{"id":ident,"fingerprint":fingerprint,"deduplicated":False,"mode":"live"})
         if path == "/api/webhooks/alertmanager":
-            expected=os.environ.get("OPSFABRIC_ALERTMANAGER_TOKEN")
-            if not expected: return self.json(503,{"error":"Alertmanager webhook token is not configured"})
-            if not hmac.compare_digest(self.headers.get("Authorization", ""),"Bearer "+expected): return self.json(401,{"error":"Invalid webhook token"})
+            if not webhook_ok: return self.json(401,{"error":"Invalid webhook token"})
             items=[]
             for item in data.get("alerts",[]):
                 labels=item.get("labels",{}); name=labels.get("alertname","Alertmanager alert"); service=labels.get("service",labels.get("app",labels.get("job","unknown service")))
@@ -173,6 +304,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not exists:
                         ident="ALT-"+uuid.uuid4().hex[:10].upper(); conn.execute("INSERT INTO alerts(id,fingerprint,name,service,severity,source,status,summary,labels,starts_at) VALUES(?,?,?,?,?,?,?,?,?,?)",(ident,fp,item["name"],item["service"],item["severity"],item["source"],"firing",item["summary"],json.dumps(item["labels"]),item["starts_at"])); results.append({"id":ident,"deduplicated":False})
                     else: results.append({"id":exists["id"],"deduplicated":True})
+            if webhook_integration_id: conn.execute("UPDATE integrations SET status='connected',last_sync=CURRENT_TIMESTAMP WHERE id=?",(webhook_integration_id,)); audit(conn,"integration.webhook_received",webhook_integration_id,{"alerts":len(items)})
             conn.commit(); return self.json(202,{"received":len(items),"results":results})
         if path == "/api/integrations":
             kind=data.get("kind",""); meta=next((x for x in CATALOG if x[0]==kind),None)
@@ -261,7 +393,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(502,{"ok":False,"status":"error","error":"Connection check failed: "+str(exc)[:240]})
         return self.json(404,{"error":"Not found"})
     def do_PATCH(self):
-        path=urlparse(self.path).path.split("/"); conn=db(); data=self.body()
+        path=urlparse(self.path).path.split("/"); data=self.body(); identity,blocked=self.authorize("/".join(path[:3]))
+        if blocked: return
+        roles=("admin",) if len(path)>2 and path[2] in ("workflows","workflow-runs","topology","slo","integrations") else ("admin","responder")
+        if not self.allow_mutation(identity,roles): return
+        conn=tenant_db(identity["organization_id"] if identity else None)
         if len(path)==4 and path[1]=="api" and path[2]=="alerts":
             ident=path[3]; status=data.get("status")
             if status not in ("acknowledged","resolved","firing"): return self.json(400,{"error":"Invalid alert status"})
@@ -286,11 +422,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200,{"id":ident,"status":status}) if cur.rowcount else self.json(404,{"error":"Incident not found"})
         return self.json(404,{"error":"Not found"})
     def do_DELETE(self):
-        path=urlparse(self.path).path.split("/"); conn=db()
+        path=urlparse(self.path).path.split("/"); identity,blocked=self.authorize("/".join(path[:3]))
+        if blocked: return
+        if not self.allow_mutation(identity,("admin",)): return
+        conn=tenant_db(identity["organization_id"] if identity else None)
         if len(path)==4 and path[1]=="api" and path[2]=="integrations":
             cur=conn.execute("DELETE FROM integrations WHERE id=?",(path[3],))
             if cur.rowcount: audit(conn,"integration.disconnect",path[3],{})
-            conn.commit(); return self.json(200,{"deleted":bool(cur.rowcount)})
+            conn.commit()
+            if cur.rowcount and identity:
+                central=identity_db(); central.execute("DELETE FROM webhook_tokens WHERE organization_id=? AND integration_id=?",(identity["organization_id"],path[3])); central.commit(); central.close()
+            return self.json(200,{"deleted":bool(cur.rowcount)})
         return self.json(404,{"error":"Not found"})
 
 class StaticHandler(Handler):

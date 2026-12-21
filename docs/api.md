@@ -1,6 +1,22 @@
 # Local MVP API
 
-Base URL: `http://localhost:8000/api`. Responses are JSON. The starter has no authentication and is intended for local development only.
+Base URL: `http://localhost:8000/api`. Responses are JSON. Protected routes can require prototype bearer authentication when configured; the server is intended for local development only.
+
+## Identity and organizations
+
+Organization registration/login are available in the local starter. Registration is enabled unless `OPSFABRIC_ALLOW_SIGNUP=0`; set `OPSFABRIC_REQUIRE_AUTH=1` to require a bearer session for protected APIs. Sessions last 12 hours. Each organization routes to its own SQLite file. Passwords use scrypt hashes. These are prototype controls, not SSO or production identity.
+
+| Method | Path | Behavior |
+|---|---|---|
+| POST | `/auth/register` | Create `{ "organization", "email", "password" }`; password minimum 12 chars; returns bearer token. |
+| POST | `/auth/login` | Login with email/password and optional `organization_slug`; returns bearer token. |
+| POST | `/auth/logout` | Revoke the current token. |
+| GET | `/auth/me` | Return current user and organization. |
+| GET | `/organizations/current` | Read organization profile. |
+| GET | `/organizations/members` | List users in the current organization. |
+| POST | `/organizations/members` | Admin adds a user with email, temporary password and role (`admin`, `responder`, `viewer`). |
+
+Send `Authorization: Bearer <access_token>` for protected APIs. Admins manage integrations, topology, SLOs, workflows and members. Responders can manage incidents and alerts. Viewers have read-only access.
 
 | Method | Path | Behavior |
 |---|---|---|
@@ -9,6 +25,8 @@ Base URL: `http://localhost:8000/api`. Responses are JSON. The starter has no au
 | GET | `/integrations` | Configured local integration instances. |
 | POST | `/integrations` | Add `{ "kind", "name", "endpoint" }`; starts disconnected. |
 | POST | `/integrations/{id}/validate` | Validate Prometheus/VictoriaMetrics endpoint with a read-only `up` query. |
+| POST | `/integrations/{id}/webhook-token` | Admin rotates an Alertmanager instance token; returned once. |
+| GET | `/metrics/query?integration_id=...&query=...` | Run a bounded-length read-only PromQL query on a validated Prometheus-compatible instance. |
 | DELETE | `/integrations/{id}` | Disconnect and delete an instance. |
 | GET | `/alerts` | Normalized live records when present; otherwise sample records with `mode: demo`. |
 | GET | `/alerts/correlations` | Rule-based groups with common service/labels and a five-minute explanation. |

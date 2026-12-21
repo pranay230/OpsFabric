@@ -27,7 +27,7 @@ Correlation should retain source event IDs and explain grouping with timestamps,
 
 ## Data and tenant boundaries
 
-Use organization-scoped keys and database row-level enforcement in a production datastore. Authorize each query and mutation at the API boundary. Tenant ID must be part of cache keys, event partition keys and object storage paths. The local MVP is single-workspace and has no authentication; SQLite is for local exploration only.
+Use organization-scoped keys and database row-level enforcement in a production datastore. Authorize each query and mutation at the API boundary. Tenant ID must be part of cache keys, event partition keys and object storage paths. The local starter issues bearer sessions and routes each organization's records to a separate SQLite file. This is a local isolation prototype; SQLite file separation is not a substitute for tested production tenant isolation, backup controls or a managed database.
 
 ## Deployment evolution
 
